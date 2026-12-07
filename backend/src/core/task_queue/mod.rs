@@ -430,7 +430,20 @@ impl TaskQueue {
                     }
                 }
 
-                // 2. Mark running tasks as cancelled (best effort since we can't kill the thread easily)
+                // 2. Running tasks for the same library: wait for them to
+                //    actually finish instead of just marking them cancelled.
+                //
+                //    Marking a running library_scan as "cancelled" does NOT stop
+                //    its thread (it only flips a status flag that the scanner
+                //    polls).  The old scan therefore keeps writing books while
+                //    the new scan starts running -> the two scans race on the
+                //    same library.  Deleting a book on one side while the other
+                //    inserts a chapter for it produces
+                //    "Failed to create chapter: FOREIGN KEY constraint failed"
+                //    storms and incomplete library scans.
+                //
+                //    Waiting (bounded) for the old task to reach a terminal
+                //    state serialises scans per library and eliminates the race.
                 if let Ok(running_tasks) = self.task_repo.find_by_status("running").await {
                     for t in running_tasks {
                         if t.task_type == "library_scan"
@@ -440,26 +453,34 @@ impl TaskQueue {
                             && let Some(lid) = t_data.get("library_id").and_then(|v| v.as_str())
                             && lid == library_id
                         {
-                            info!(task_id = %t.id, library_id = %library_id, "Marking running library scan as cancelled");
-
-                            // Manually update status since cancel() forbids running tasks
-                            if let Err(e) = self
-                                .task_repo
-                                .update_status(
-                                    &t.id,
-                                    TaskStatus::Cancelled.as_str(),
-                                    Some(&crate::core::app::error::ErrorResponse::from_error(
-                                        &TingError::timeout(
-                                            crate::core::app::error::DeadlineErrorKind::Cancelled,
-                                            "task.replace",
-                                            "Cancelled by new task".into(),
-                                        ),
-                                    )),
-                                    t.retries,
-                                )
-                                .await
-                            {
-                                error!(task_id = %t.id, error = %e, "Failed to mark running task as cancelled");
+                            info!(
+                                task_id = %t.id,
+                                library_id = %library_id,
+                                "Waiting for running library scan to finish (serialising per library)"
+                            );
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(3600);
+                            loop {
+                                let still_running = self
+                                    .task_repo
+                                    .find_by_id(&t.id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|rec| rec.status == "running")
+                                    .unwrap_or(false);
+                                if !still_running {
+                                    break;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    warn!(
+                                        task_id = %t.id,
+                                        library_id = %library_id,
+                                        "Timed out waiting for running library scan; proceeding anyway"
+                                    );
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                             }
                         }
                     }

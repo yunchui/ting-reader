@@ -198,8 +198,24 @@ impl LibraryScanner {
         .await;
 
         // 2. Process each directory group as a book
-        let (dir_groups, coalesced_range_dirs) =
+        let (mut dir_groups, coalesced_range_dirs) =
             coalesce_local_range_directory_groups(path, dir_groups);
+        // Top-level directory aggregation.
+        //
+        // For a book stored as a top-level folder whose audio lives in nested
+        // sub-folders (e.g. 剑来 - 声娱/第01季..第09季, 鬼吹灯-周建龙/I-1..II-4,
+        // or an entire book placed one level deep), the scanner previously only
+        // created one book per directory that *directly* contained audio files.
+        // The top-level folder had none, so the whole book was never seen -
+        // one of the two causes of "the library scan is incomplete".
+        //
+        // Here we promote such a top-level folder to a single book: every audio
+        // file from all of its descendants is folded into the top-level folder
+        // and the descendant directories are dropped from the group map so they
+        // are not also emitted as separate books.  Dir groups whose top-level
+        // folder already contains audio directly (legacy single-folder books)
+        // are left untouched.
+        coalesce_top_level_directory_groups(path, &mut dir_groups);
         let live_book_state_paths: HashSet<String> = dir_groups
             .keys()
             .map(|dir| dir.to_string_lossy().to_string())
@@ -830,6 +846,64 @@ fn coalesce_local_range_directory_groups(
     }
 
     (dir_groups, coalesced_range_dirs)
+}
+
+/// Fold audio files from all descendant directories of a top-level library
+/// folder into that folder itself so the whole folder becomes a single book.
+///
+/// The scanner's core model is "one book per directory that directly contains
+/// audio files".  A book whose audio lives one or more levels below a top-level
+/// folder therefore never became a book - its top-level folder had no audio and
+/// every nested sub-folder was treated as its own book (or skipped entirely
+/// when the folder was created after the last full scan).
+///
+/// This helper promotes such top-level folders to a single book:
+///
+///   * For every direct child `top` of `root`:
+///     - if `top` itself already contains audio (classic single-folder book),
+///       leave it untouched;
+///     - otherwise gather the audio files of *all* descendant directories of
+///       `top` into `dir_groups[top]` and remove the descendant entries so they
+///       are not emitted as separate books.
+///
+/// Only groups whose key is a strict descendant of `top` are folded.  The
+/// per-file book/loop path and chapter `path` fields keep their real file
+/// paths, so playback and progress stay correct.
+fn coalesce_top_level_directory_groups(
+    root: &Path,
+    dir_groups: &mut HashMap<PathBuf, Vec<PathBuf>>,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let top_dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && p != root)
+        .collect();
+
+    for top in top_dirs {
+        // Legacy single-folder book (audio directly in `top`): keep as-is.
+        if dir_groups.contains_key(&top) {
+            continue;
+        }
+        let descendants: Vec<PathBuf> = dir_groups
+            .keys()
+            .filter(|dir| dir.starts_with(&top))
+            .cloned()
+            .collect();
+        if descendants.is_empty() {
+            continue;
+        }
+        let mut folded: Vec<PathBuf> = Vec::new();
+        for child in descendants {
+            if let Some(mut files) = dir_groups.remove(&child) {
+                folded.append(&mut files);
+            }
+        }
+        if !folded.is_empty() {
+            dir_groups.entry(top).or_default().extend(folded);
+        }
+    }
 }
 
 fn infer_local_series_directories<'a>(

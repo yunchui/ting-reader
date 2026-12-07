@@ -379,24 +379,20 @@ impl LibraryScanner {
                 }
             }
 
-            let has_baseline = self
-                .scan_state_repo
-                .find(library_id, library_path, "local_baseline")
-                .await?
-                .is_some()
-                || !self
-                    .scan_state_repo
-                    .find_by_library_kind(library_id, "local_file")
-                    .await?
-                    .is_empty();
-
-            if paths.is_empty() && !scraper_config.disable_watcher && has_baseline {
-                Some(Vec::new())
-            } else if paths.is_empty() {
-                None
-            } else {
-                Some(paths)
-            }
+            // Incremental-delta optimization guard:
+            // When no dirty path was reported by the watcher we must NOT short
+            // circuit to an empty scan set.  An empty scoped set makes every
+            // new/untracked top-level directory permanently invisible to the
+            // scanner (the watcher misses events for freshly created trees,
+            // especially after restart or direct copies), which manifests as
+            // "library scan is incomplete" with whole books missing.
+            //
+            // Returning `None` (full-tree walk) is safe here: directories that
+            // were already scanned carry a fingerprint and are skipped cheaply,
+            // and the full walk guarantees new top-level directories are picked
+            // up.  This also keeps the behaviour uniform regardless of whether
+            // the watcher is enabled or a baseline exists.
+            if paths.is_empty() { None } else { Some(paths) }
         } else {
             scan_paths
         };

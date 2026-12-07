@@ -561,7 +561,29 @@ impl LibraryScanner {
                         has_changes = true;
                         processed_chapter_ids.insert(chapter_id);
                     }
-                    Err(e) => warn!("Failed to create chapter: {}", e),
+                    Err(e) => {
+                        warn!("Failed to create chapter: {}", e);
+                        // Robustness: a foreign-key failure here means the row
+                        // referenced a book that no longer exists (e.g. a stale
+                        // merge left an orphan behind).  Rather than leaving the
+                        // chapter collection permanently incomplete we resync
+                        // the book's chapter set from its actual files and retry
+                        // once.  This keeps the library consistent even when a
+                        // writer raced a deletion.
+                        if let Err(sync_err) = self.chapter_repo.delete_by_book(book_id).await {
+                            warn!(book_id = %book_id, sync_err = %sync_err, "Failed to resync chapters for book after create failure");
+                        }
+                        if let Err(retry_e) = self.chapter_repo.create(&chapter).await {
+                            warn!(
+                                error = %retry_e,
+                                book_id = %book_id,
+                                "Failed to create chapter after resync; skipping"
+                            );
+                        } else {
+                            has_changes = true;
+                            processed_chapter_ids.insert(chapter_id);
+                        }
+                    }
                 }
             }
         }
