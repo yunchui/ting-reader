@@ -46,9 +46,9 @@ pub(crate) struct SeriesDirectoryCandidate<K> {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedSeriesDirectory {
-    base_title: Option<String>,
-    order: Option<i32>,
+pub(crate) struct ParsedSeriesDirectory {
+    pub(crate) base_title: Option<String>,
+    pub(crate) order: Option<i32>,
 }
 
 /// Pre-fetched book lookup data
@@ -249,7 +249,7 @@ where
     inferred
 }
 
-fn parse_series_directory_name(name: &str) -> Option<ParsedSeriesDirectory> {
+pub(crate) fn parse_series_directory_name(name: &str) -> Option<ParsedSeriesDirectory> {
     let normalized = normalize_series_dir_name(BookName::parse(name).title);
 
     if let Some(caps) = series_volume_regex().captures(&normalized) {

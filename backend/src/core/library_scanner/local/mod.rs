@@ -6,7 +6,7 @@ use super::{LibraryScanner, LocalLibraryScanContext, MetadataSource, ScanResult,
 use crate::core::app::error::Result;
 use crate::core::library_scanner::shared::{
     ChapterRangeDir, CoalescedRangeDirs, SeriesDirectoryCandidate, infer_series_directories,
-    parse_chapter_range_dir_name, select_mergeable_range_groups,
+    parse_chapter_range_dir_name, parse_series_directory_name, select_mergeable_range_groups,
 };
 use crate::db::repository::Repository;
 use chapters::ChapterProcessingOptions;
@@ -869,6 +869,13 @@ fn coalesce_local_range_directory_groups(
 /// Only groups whose key is a strict descendant of `top` are folded.  The
 /// per-file book/loop path and chapter `path` fields keep their real file
 /// paths, so playback and progress stay correct.
+///
+/// A `top` directory whose direct children form a numbered series (two or
+/// more directories that parse as series volumes/seasons, e.g. 第一部/第二部/
+/// 第三部 or S01/S02/S03 or 第01季/第02季) is a *series container*, not a
+/// single book - the volumes must each become their own book so they can be
+/// grouped into a series.  Such containers are left untouched so folding never
+/// swallows a multi-volume series into one book.
 fn coalesce_top_level_directory_groups(
     root: &Path,
     dir_groups: &mut HashMap<PathBuf, Vec<PathBuf>>,
@@ -884,6 +891,13 @@ fn coalesce_top_level_directory_groups(
     for top in top_dirs {
         // Legacy single-folder book (audio directly in `top`): keep as-is.
         if dir_groups.contains_key(&top) {
+            continue;
+        }
+        // A top-level directory whose direct children are numbered series
+        // volumes is a series container - its volumes stay separate books.
+        // Only fold when the descendants are *not* a numbered series, i.e. a
+        // single book spread across generic nested sub-folders.
+        if top_is_series_container(&top, dir_groups) {
             continue;
         }
         let descendants: Vec<PathBuf> = dir_groups
@@ -904,6 +918,39 @@ fn coalesce_top_level_directory_groups(
             dir_groups.entry(top).or_default().extend(folded);
         }
     }
+}
+
+/// True when `top`'s *direct* child directories that own audio groups are a
+/// numbered series (at least two child directories whose names parse as series
+/// volumes/seasons).
+fn top_is_series_container(top: &Path, dir_groups: &HashMap<PathBuf, Vec<PathBuf>>) -> bool {
+    let mut series_child_count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(top) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if !child.is_dir() {
+                continue;
+            }
+            // Only consider children that are actual book groups (the folding
+            // logic below only ever folds descendant groups, so children
+            // without audio are irrelevant).
+            let is_book_group = dir_groups.keys().any(|dir| dir == &child)
+                || dir_groups.keys().any(|dir| dir.starts_with(&child));
+            if !is_book_group {
+                continue;
+            }
+            let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if parse_series_directory_name(name).is_some() {
+                series_child_count += 1;
+                if series_child_count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn infer_local_series_directories<'a>(

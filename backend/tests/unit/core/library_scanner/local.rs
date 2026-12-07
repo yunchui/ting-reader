@@ -116,6 +116,64 @@ async fn parent_series_people_reach_saved_volumes_and_numeric_chapter_indexes() 
     }
 }
 
+#[tokio::test]
+async fn top_level_folder_with_generic_nested_subdirs_folds_into_one_book() {
+    use crate::core::library_scanner::{LocalLibraryScanContext, ScanMode, test_support};
+    let directory = tempfile::tempdir().unwrap();
+    let scanner = test_support::scanner(directory.path());
+    let root = directory.path().join("library");
+    let book = root.join("独立有声书");
+    // Audio lives inside generic (non-volume, non-range) nested sub-folders.
+    // This is the case `coalesce_top_level_directory_groups` exists for: the
+    // top-level folder must fold into a single book instead of being lost.
+    for (sub, names) in [("分集", &["001", "002"][..]), ("花絮", &["003"][..])] {
+        let dir = book.join(sub);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            std::fs::write(
+                dir.join(format!("{name}.strm")),
+                "https://example.test/audio",
+            )
+            .unwrap();
+        }
+    }
+    let library = test_support::library(&scanner, &root).await;
+    let config = crate::db::models::ScraperConfig {
+        cloud_mode: true,
+        extract_audio_cover: false,
+        metadata_priority: vec!["local_metadata".into()],
+        ..Default::default()
+    };
+    for mode in [ScanMode::Full, ScanMode::Incremental] {
+        let result = scanner
+            .scan_local_library(LocalLibraryScanContext {
+                library_id: &library.id,
+                path: &root,
+                task_id: None,
+                last_scanned: None,
+                scraper_config: &config,
+                mode,
+                scan_paths: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.failed_count, 0, "{:?}", result.errors);
+        let books = scanner
+            .book_repo
+            .find_by_library(&library.id)
+            .await
+            .unwrap();
+        assert_eq!(books.len(), 1, "whole book must fold into a single book");
+        assert_eq!(books[0].title.as_deref(), Some("独立有声书"));
+        let chapters = scanner
+            .chapter_repo
+            .find_by_book(&books[0].id)
+            .await
+            .unwrap();
+        assert_eq!(chapters.len(), 3);
+    }
+}
+
 #[test]
 fn series_generation_defaults_on_for_legacy_configs_and_preserves_explicit_false() {
     use crate::db::models::ScraperConfig;
